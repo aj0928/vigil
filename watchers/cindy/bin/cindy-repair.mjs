@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { collectCindyCiSync } from './cindy-ci.mjs';
 import { taskRepairPolicy } from './cindy-feedback-policy.mjs';
 import { acquireLock, AUTHOR_RECLAIMED, clearOrphanGuard, DEPLOY_LOCK_NAME, helperLockName, inspectLocks, lockStatus, readPr, writePr } from './cindy-state.mjs';
-import { optionalConfig, requireConfig } from './profile.mjs';
+import { optionalConfig, optionalConfigStrict, requireConfig } from './profile.mjs';
 import { acquireValidationSlot, runStreaming, validationConfig } from './cindy-validation-runtime.mjs';
 import { configuredLogin, configuredUserId, isOwnLogin } from './cindy-identity.mjs';
 import {
@@ -419,7 +419,7 @@ function boundSession(paths, task) {
 
 function ghPr(task, ghFn, requireHead = true) {
   const pr = ghJson(['pr', 'view', String(task.number), '--repo', task.repo, '--json', 'state,isDraft,headRefOid,headRefName,baseRefOid'], ghFn);
-  if (pr.state !== 'OPEN' || pr.isDraft === true) fail('PR must be OPEN and non-draft');
+  if (pr.state !== 'OPEN' || (pr.isDraft === true && task.draftMode !== true)) fail('PR must be OPEN and non-draft');
   if (pr.headRefName !== task.headRefName) fail(`PR branch mismatch: expected ${task.headRefName}`);
   if (!isSha(pr.headRefOid)) fail('gh PR headRefOid is invalid');
   if (requireHead && pr.headRefOid !== task.headRefOid) fail(`task head is stale: ${task.headRefOid} != ${pr.headRefOid}`);
@@ -553,6 +553,16 @@ const KEEL_RUN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 // flow evidence; 3 = a fixed run id whose ledger is created by the first pstack_decide(op:"decide").
 // A task is verified against the version it was dispatched with, so raising this never breaks one in flight.
 export const KEEL_FLOW_VERSION = 3;
+// keelEnabled=false in profile.json (or CINDY_KEEL_ENABLED=false) dispatches new repair tasks without
+// the Keel contract; a keelFlow=false task needs no keelLedgerRoot and no --keel-run at finalize.
+export function keelEnabled(env = process.env) {
+  const value = optionalConfigStrict('keelEnabled', { envVar: 'CINDY_KEEL_ENABLED', env, fallback: true });
+  return !(value === false || value === 0 || ['false', '0', 'no', 'off'].includes(String(value).trim().toLowerCase()));
+}
+export function workerModelGroup(env = process.env) {
+  const value = optionalConfigStrict('workerModelGroup', { envVar: 'CINDY_WORKER_MODEL_GROUP', env, fallback: null });
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
 
 // The Keel run id of a v3 task. Derived from the dispatch id so the prompt can hand it out and the
 // gate can recompute it; shaped like Keel's own ids (run-<14 digits>-<hex>) so name-sorted ledger
@@ -595,6 +605,7 @@ export function keelLedgerProblem(root, { required = false } = {}) {
 // A v3 run id is fixed per task. Current Keel only creates the ledger file in pstack_decide(op:"decide"),
 // so the first decision necessarily precedes the binding row and no start row exists to check.
 export function verifyKeelRun({ task, runId, root = keelLedgerRoot(), validatedHead, verification }) {
+  if (task?.keelFlow === false) return { status: 'disabled' };
   const version = task.keelFlowVersion ?? 1;
   if (!root && version < 2) return { status: 'disabled' };
   if (task.keelFlow !== true) return { status: 'not-required-legacy-task' };
@@ -877,7 +888,8 @@ export function assertDisputesAdjudicated({ scs, workers, task, fixedAfterReview
     });
     if (!disputed.length || ruled) continue;
     if (sc.evidence.some((line) => line.trim().startsWith(ADJUDICATE_SKIPPED))) continue;
-    fail(`[ADJUDICATE_REQUIRED] ${sc.id} closes P0/P1/P2 review feedback (${disputed.join(', ')}) as no-change without an adjudicate worker; open one with smart route model_group="praise-decide", or add an evidence line starting with "${ADJUDICATE_SKIPPED}" stating why none could be opened`);
+    const route = workerModelGroup() ?? 'praise-decide';
+    fail(`[ADJUDICATE_REQUIRED] ${sc.id} closes P0/P1/P2 review feedback (${disputed.join(', ')}) as no-change without an adjudicate worker; open one with smart route model_group="${route}", or add an evidence line starting with "${ADJUDICATE_SKIPPED}" stating why none could be opened`);
   }
 }
 
@@ -1202,7 +1214,7 @@ export function policyCiResult(ci, head) {
 }
 function checkStatus(task, head, ghFn) {
   const pr=ghJson(['pr','view',String(task.number),'--repo',task.repo,'--json','id,number,state,isDraft,headRefOid,baseRefOid,baseRefName'],ghFn);
-  if(pr.headRefOid!==head || pr.state!=='OPEN' || pr.isDraft) return policyCiResult({status:'unknown',reason:'PR changed before CI collection'},head);
+  if(pr.headRefOid!==head || pr.state!=='OPEN' || (pr.isDraft && task.draftMode !== true)) return policyCiResult({status:'unknown',reason:'PR changed before CI collection'},head);
   return policyCiResult(collectCindyCiSync({pr:{...pr,repo:task.repo},ghFn:args=>ghFn(GH,args)}),head);
 }
 

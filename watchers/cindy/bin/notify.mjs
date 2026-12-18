@@ -103,6 +103,8 @@ function withNoticeLock(home, fn) {
 export function noticeId(event = {}) {
   const number = event.number ?? 'unknown';
   if (event.kind === 'merge-ready') return `merge-ready:${number}:${event.head ?? ''}`;
+  if (event.kind === 'draft-auto-ready') return `draft-auto-ready:${number}:${event.head ?? ''}`;
+  if (event.kind === 'draft-ready-blocked') return `draft-ready-blocked:${number}:${event.head ?? ''}:${event.reasonsHash ?? ''}`;
   if (event.kind === 'keel-unavailable') return `keel-unavailable:${number}:${event.day ?? ''}`;
   if (event.kind === 'blocked-escalate') return `escalate:${number}:${event.head ?? ''}:${event.cause ?? event.blockedKind ?? ''}`;
   return `${event.kind}:${number}`;
@@ -149,6 +151,12 @@ export function formatNoticeText(events = []) {
     const url = event.url ? ` ${event.url}` : '';
     if (event.kind === 'merge-ready') {
       return `PR #${number}${url} 已经可以合并：必需检查全绿、讨论已处理。请打开链接手动点合并。`;
+    }
+    if (event.kind === 'draft-auto-ready') {
+      return `PR #${number}${url} 必需检查已全绿、无冲突且标题与设计依据合格，已自动从 Draft 转为 Ready，进入审查跟进。`;
+    }
+    if (event.kind === 'draft-ready-blocked') {
+      return `PR #${number}${url} 必需检查已全绿且无冲突，但未满足自动转 Ready 门禁（${event.reasonsText ?? event.reason ?? 'gate failed'}），暂保持 Draft，请补齐标题前缀或正文「引用的设计规范」。`;
     }
     if (event.kind === 'keel-unavailable') {
       return `PR #${number}${url} 有待修复的反馈，但 Keel 台账读不到（${event.cause ?? 'ledger unreadable'}），本轮没有派发修复会话、没有扣轮次。请检查 keelLedgerRoot / keelNamespace 配置或 Keel 安装；恢复后盯梢会自动继续。`;

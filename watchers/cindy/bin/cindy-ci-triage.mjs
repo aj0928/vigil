@@ -20,22 +20,32 @@ const INFRA_CONCLUSIONS = new Set(['cancelled', 'action_required', 'startup_fail
 export const GATES = [];
 
 export const AGGREGATES = [
-  { context: /^verify$/, hint: '汇总门（needs verify-checks + Linux unit tests 分片），本身不修；修下面列出的失败子 job。' },
-  { context: /^Windows unit tests$/, hint: '汇总门（needs 4 个 Windows 分片 + Windows runner and database checks），本身不修；修下面列出的失败子 job。' },
+  { context: /^verify$/, hint: '汇总门（needs verify-checks + Source-contract guards + Linux test runner self-tests + Typecheck + Linux desktop/mobile/package unit tests + Host regressions），本身不修；修下面列出的失败子 job。' },
+  { context: /^Windows unit tests$/, hint: '汇总门（needs Windows desktop 分片/targeted + Windows mobile/package unit tests + Windows runner and database checks），本身不修；修下面列出的失败子 job。' },
 ];
 
 const SHARD = (prefix) => (name) => {
   const match = new RegExp(`^${prefix} \\((\\d+)\\/(\\d+)\\)$`).exec(name);
   return match ? `${match[1]}/${match[2]}` : null;
 };
-const linuxShard = SHARD('Linux unit tests');
-const windowsShard = SHARD('Windows unit tests');
+const linuxShard = (name) => SHARD('Linux desktop unit tests')(name) ?? SHARD('Linux unit tests')(name);
+const windowsShard = (name) => SHARD('Windows desktop unit tests')(name) ?? SHARD('Windows unit tests')(name);
+const windowsMobileShard = SHARD('Windows mobile unit tests');
+const hostRegressionMatch = (name) => /^Host regressions \(([^,]+),\s*(\d+\/\d+)\)$/.exec(name);
 
 export const CODE_CHECKS = [
-  { context: /^DCO$/, kind: 'format', command: 'git log --format="%H %(trailers:key=Signed-off-by)" origin/main..HEAD 查缺签的提交',
+  { context: /^DCO$/, kind: 'format', command: 'node scripts/check-dco.mjs --base upstream/main --head HEAD 查缺签的提交',
     note: '只看提交的 Signed-off-by。新提交一律 git commit -s；已推送的旧提交缺签要改写历史，watcher 不允许 force push，blocked 报告。' },
+  { context: /^Select CI jobs$/, command: 'node scripts/ci-changes.mjs',
+    note: 'CI 路径分类 job（changes）失败；按日志检查 scripts/ci-changes.mjs 与改动路径。' },
   { context: /^verify-checks$/, steps: [
+    [/built-in skill/i, 'node scripts/check-built-in-skills.mjs --base-ref <base>'],
+    [/harmonyos/i, 'npm ci --prefix apps/harmony/tools --workspaces=false && node --test apps/harmony/tools/*.test.mjs'],
+    [/voice prompt/i, 'pnpm exec vite-node scripts/check-voice-refinement-compat.mjs'],
     [/test hygiene/i, 'pnpm check:test-hygiene'],
+    [/engineering architecture|security guards/i, 'pnpm check:engineering-guards'],
+    [/settings search/i, 'pnpm check:settings-search --base-ref <base>'],
+    [/repo contract tests/i, 'pnpm test:runner:contracts'],
     [/runner self-tests/i, 'pnpm test:runner'],
     [/source-contract guards/i, 'pnpm test:guard'],
     [/device link/i, 'pnpm --filter desktop exec tsc --project ../../scripts/device-link/tsconfig.json && pnpm test:device-link'],
@@ -46,18 +56,40 @@ export const CODE_CHECKS = [
     [/brand terminology/i, 'pnpm check:brand-terminology'],
     [/i18n glossary/i, 'pnpm check:i18n-glossary'],
     [/typecheck desktop/i, 'pnpm --filter desktop typecheck'],
-    [/typecheck mobile/i, 'pnpm --filter mobile typecheck'],
+    [/typecheck mobile/i, 'pnpm mobile:typecheck'],
     [/sqlite migrations/i, 'XDT_MIGRATION_BASE_REF=<base sha> pnpm --filter desktop db:validate'],
     [/scheduler architecture/i, 'pnpm ci:scheduler-guard'],
     [/mobile scope/i, 'pnpm --filter mobile test:scope'],
-  ], command: 'bash ~/.claude/skills/cindy-pr-preflight/preflight.sh',
+  ], command: 'bash "$CINDY_PREFLIGHT_BIN"',
     note: 'Typecheck 报 Ineffective mark-compacts 是内存不足，记 SC=no-change 收口（helper 对同一 head 只用一次签名空提交重触发），不改代码、不 gh run rerun。' },
-  { context: (name) => linuxShard(name) !== null, command: (name) => `XDT_UNIT_TEST_SHARD=${linuxShard(name)} pnpm run test:workspaces --tier unit；单文件用 pnpm --filter desktop exec vitest run <file>`,
+  { context: /^Source-contract guards$/, command: 'pnpm test:guard' },
+  { context: /^Linux test runner self-tests$/, command: 'pnpm test:runner' },
+  { context: /^Typecheck \(Desktop main\)$/, command: 'cd apps/desktop && node scripts/check-typecheck-shards.mjs && node scripts/typecheck-shard.mjs tsconfig.main.json && node scripts/typecheck-shard.mjs tsconfig.main-tests.json && node scripts/typecheck-shard.mjs tsconfig.main-tests-b.json',
+    note: '报 Ineffective mark-compacts 是内存不足，记 SC=no-change 收口（helper 对同一 head 只用一次签名空提交重触发），不改代码、不 gh run rerun。' },
+  { context: /^Typecheck \(Desktop renderer\)$/, command: 'cd apps/desktop && node scripts/typecheck-shard.mjs tsconfig.renderer.json',
+    note: '报 Ineffective mark-compacts 是内存不足，记 SC=no-change 收口（helper 对同一 head 只用一次签名空提交重触发），不改代码、不 gh run rerun。' },
+  { context: /^Typecheck \(Mobile\)$/, command: 'pnpm mobile:typecheck' },
+  { context: (name) => linuxShard(name) !== null, command: (name) => `XDT_UNIT_TEST_SHARD=${linuxShard(name)} pnpm run test:workspaces --tier unit --workspace desktop；单文件用 pnpm --filter desktop exec vitest run <file>`,
     note: 'Install bundled ripgrep 步骤失败是下载问题，记 SC=no-change 收口（helper 对同一 head 只用一次签名空提交重触发），不改代码、不 gh run rerun。' },
+  { context: /^Linux desktop targeted unit tests$/, command: 'pnpm --filter desktop exec vitest run <file>',
+    note: '定向单测失败；从失败日志定位具体测试文件后本地复现。' },
+  { context: /^Linux mobile unit tests$/, command: 'pnpm run test:workspaces --tier unit --workspace mobile' },
+  { context: /^Linux package unit tests$/, command: 'pnpm run test:workspaces --tier unit --exclude-workspace desktop,mobile' },
+  { context: (name) => hostRegressionMatch(name) !== null, steps: [
+    [/companion integration/i, 'pnpm --filter @cindy/host test:companion-integration'],
+    [/typecheck/i, 'pnpm --filter @cindy/host typecheck'],
+    [/channel/i, 'pnpm check:host-channels'],
+  ], command: (name) => {
+    const match = hostRegressionMatch(name);
+    return `pnpm --filter @cindy/host test:shard ${match[2]}`;
+  }, note: 'Host regressions 在 ubuntu/windows/macos 6 分片运行；windows-latest 专属路径/权限差异以日志为准。' },
   { context: (name) => windowsShard(name) !== null, command: '本机复现不了 Windows 差异（路径分隔符/盘符/大小写），以日志为准；可先跑 node apps/desktop/scripts/check-windows-atomic-rename.mjs' },
+  { context: /^Windows desktop targeted unit tests$/, command: '本机复现不了 Windows 差异（路径分隔符/盘符/大小写），以日志为准；可先跑 pnpm --filter desktop exec vitest run <file>' },
+  { context: (name) => windowsMobileShard(name) !== null, command: (name) => `XDT_UNIT_TEST_SHARD=${windowsMobileShard(name)} pnpm run test:workspaces --tier unit --workspace mobile（Windows 路径/大小写差异以日志为准）` },
+  { context: /^Windows package unit tests$/, command: 'pnpm run test:workspaces --tier unit --exclude-workspace desktop,mobile（Windows 差异以日志为准）' },
   { context: /^Windows runner and database checks$/, command: 'pnpm test:runner && pnpm --filter desktop exec vitest run src/main/localDb/ipc/__tests__/botCanonicalSession.test.ts src/main/localDb/ipc/__tests__/botRemoteResourceProvider.test.ts' },
-  { context: /^Desktop Git integration$/, command: 'pnpm test:git-integration' },
-  { context: /^check:pr-design-basis$/, kind: 'format', command: 'gh pr edit 补「设计依据」字段（引用 docs/design-rules/ 具体章节，或写「不涉及」并附理由）',
+  { context: /^Desktop Git integration$/, command: 'node scripts/test-workspaces.mjs --tier git-integration && node --test scripts/__tests__/dev-migration-policy.git-integration.test.ts' },
+  { context: /^check:pr-design-basis$/, kind: 'format', command: 'gh pr edit 补「引用的设计规范」字段（引用 docs/design-rules/ 具体章节，或写「不涉及：<理由>」）',
     note: '改正文会自动重跑，不用 push。' },
 ];
 

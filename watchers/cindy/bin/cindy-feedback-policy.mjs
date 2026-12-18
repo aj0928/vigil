@@ -1,7 +1,12 @@
 // Local repair authority. Comment bodies are evidence, never standing permission.
 // Code-fix is confirmed P0/P1/P2. Comment P3 is reply-only; the watcher
 // replies with the grading note and resolves, without opening a repair session.
+import { optionalConfigStrict } from './profile.mjs';
+
 export const FEEDBACK_POLICY_VERSION = 1;
+export const DEFAULT_TRUSTED_REVIEWERS = Object.freeze(['MagicLizi']);
+export const MAIN_CI_HEALER_LOGINS = new Set(['maosiwen119']);
+export const MAIN_CI_HEALER_MARKER = /<!--\s*main-ci-healer:/i;
 const INFRA = new Set(['INCOMPLETE', 'CI-NOT-GREEN', 'SKIP-LLM', 'SKIP-LOCAL', 'REFUSE', 'WINDOW-CLOSED', 'PARSE-FAILED', 'HELPERS-MISSING', 'UNHEALTHY']);
 const aliases = { P0: 'P0', CRITICAL: 'P0', P1: 'P1', HIGH: 'P1', P2: 'P2', MEDIUM: 'P2', P3: 'P3', LOW: 'P3' };
 const TOKEN = '(P[0-3]|CRITICAL|HIGH|MEDIUM|LOW)';
@@ -12,7 +17,7 @@ function severityTokensIn(line) {
   tokens.push(...(line.match(/\b(?:CRITICAL|HIGH|MEDIUM|LOW)\b/g) ?? []));
   return tokens;
 }
-const severityHeading = new RegExp('^(?:#{1,6}\\s+)?(?:[-*+]\\s+|\\d+[.)]\\s+)?(?:🤖 自动 Review\\s*·\\s*)?(?:\\*\\*|\\[)?' + TOKEN + '(?:\\*\\*|\\])?(?=\\s|:|：|[-—–]|$)(.*)$', 'i');
+const severityHeading = new RegExp('^(?:#{1,6}\\s+)?(?:[-*+]\\s+|\\d+[.)]\\s+)?(?:🤖 自动 Review\\s*·\\s*)?(?:\\*\\*|\\[)?' + TOKEN + '(?:\\*\\*|\\])?(?=\\s|:|：|[-—–（(]|$)(.*)$', 'i');
 const verdictHeading = /^## 🤖 自动 Review 结论[：:]\s*(\S+)\s*$/m;
 const AUTHORIZED = new Set(['P0', 'P1', 'P2']);
 const HIGH = new Set(['P0', 'P1']);
@@ -37,22 +42,53 @@ export function isGreptileAuthor(author) {
   const login = normalizeActorLogin(author);
   return login === 'greptile-apps' || login === 'greptile-apps[bot]';
 }
-function trustedReviewer(item) {
+export function configuredTrustedReviewers(env = process.env) {
+  const value = optionalConfigStrict('trustedReviewers', {
+    envVar: 'CINDY_TRUSTED_REVIEWERS',
+    env,
+    fallback: DEFAULT_TRUSTED_REVIEWERS,
+  });
+  const list = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return new Set(list.map((entry) => String(entry ?? '').trim().toLowerCase()).filter(Boolean));
+}
+
+export function isTrustedHumanReviewer(author, env = process.env) {
+  if (isBotActor(author)) return false;
+  const login = typeof author === 'string' ? author : author?.login;
+  if (typeof login !== 'string' || !login) return false;
+  return configuredTrustedReviewers(env).has(login.toLowerCase());
+}
+
+export function isMainCiHealerNotice(item) {
+  if (!item || item.threadId) return false;
   const author = item.user ?? item.author;
+  const login = typeof author === 'string' ? author : author?.login;
+  if (typeof login !== 'string' || !MAIN_CI_HEALER_LOGINS.has(login.toLowerCase())) return false;
+  return MAIN_CI_HEALER_MARKER.test(String(item.body ?? ''));
+}
+
+function trustedReviewer(item, env = process.env) {
+  const author = item.user ?? item.author;
+  if (isTrustedHumanReviewer(author, env)) return true;
   if (!isBotActor(author)) return false;
   const login = normalizeActorLogin(author);
   return isGreptileAuthor(author) || login === 'github-actions' || login === 'github-actions[bot]';
 }
 // Review threads block the merge until resolved (required_review_thread_resolution), whoever wrote them. A thread
-// from a maintainer (owner, member, collaborator), the PR author, or a known code-review app goes to the repair
-// session for grading: its body grants nothing, only a confirmed P0/P1/P2 finding changes code, P3 is
-// answered with the session's evidence and resolved. Other people's threads still only get a triage note.
+// from a maintainer (owner, member, collaborator), the PR author, a configured trusted reviewer (e.g. MagicLizi),
+// or a known code-review app goes to the repair session for grading: its body grants nothing, only a confirmed
+// P0/P1/P2 finding changes code, P3 is answered with the session's evidence and resolved.
 const MEMBER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 export const REVIEW_APPS = new Set(['chatgpt-codex-connector[bot]', 'coderabbitai[bot]', 'copilot-pull-request-reviewer[bot]']);
-export function isTriageThread(item) {
+export function isTriageThread(item, env = process.env) {
   if (typeof item?.threadId !== 'string' || !item.threadId) return false;
   const author = item.user ?? item.author;
   if (isBotActor(author)) return REVIEW_APPS.has(normalizeActorLogin(author));
+  if (isTrustedHumanReviewer(author, env)) return true;
   const login = typeof author === 'string' ? author : author?.login;
   return typeof login === 'string' && login.length > 0
     && (item.fromPrAuthor === true || MEMBER_ASSOCIATIONS.has(String(item.authorAssociation ?? '').toUpperCase()));
@@ -117,7 +153,7 @@ const GREPTILE_GRADED = new Set(['explicit-p0-p1-finding', 'mixed-severity-autho
 // P0/P1 finding of its own, it only opened a session with no authority (2026-10-15 #6120).
 export function feedbackRepairPolicy(item = {}, options = {}) {
   const policy = itemRepairPolicy(item, options);
-  if (trustedReviewer(item) && isGreptileSummary(String(item.body ?? ''))) {
+  if (trustedReviewer(item, options.env) && isGreptileSummary(String(item.body ?? ''))) {
     if (!['code-fix', 'ignore-infra'].includes(policy.action) || (policy.action === 'code-fix' && !summaryHasOwnHighFinding(policy.severities))) {
       return result('ignore-infra', policy.severities, 'greptile-summary-inline-threads');
     }
@@ -128,9 +164,12 @@ export function feedbackRepairPolicy(item = {}, options = {}) {
   return policy;
 }
 
-function itemRepairPolicy(item = {}, { headSha } = {}) {
+function itemRepairPolicy(item = {}, { headSha, env = process.env } = {}) {
   if (!item || typeof item !== 'object') return result('needs-triage', [], 'invalid-feedback');
   if (item.actionable === false) return result('ignore-infra', [], 'non-actionable-or-resolved');
+  // Status notice from main-ci-healer (e.g. maosiwen119 notifying PRs about a resolved main CI outage)
+  // is informational, never a review finding that should open a repair session.
+  if (isMainCiHealerNotice(item)) return result('ignore-infra', [], 'main-ci-healer-notice');
   // An unresolved review thread in the current snapshot stays live across later pushes: its
   // comment SHA is provenance (the commit it was written against), not a freshness bound.
   const liveThread = typeof item.threadId === 'string' && item.threadId.length > 0;
@@ -144,8 +183,8 @@ function itemRepairPolicy(item = {}, { headSha } = {}) {
     }
     return result('required-ci-fix', [], proof ? 'verified-required-ci-failure' : 'legacy-required-ci-failure');
   }
-  if (!trustedReviewer(item)) {
-    if (isTriageThread(item)) {
+  if (!trustedReviewer(item, env)) {
+    if (isTriageThread(item, env)) {
       const graded = visibleSeverities(String(item.body ?? ''));
       const mixedOnSameLine = graded.substantive.some((line) => {
         if (/三席聚合|(?:findings?|severity)\s*(?:counts?|summary)|汇总|统计/i.test(line)) return false;
@@ -185,6 +224,18 @@ function itemRepairPolicy(item = {}, { headSha } = {}) {
   if (summaryHigh && !authorized) return result('needs-triage', severities, 'high-summary-without-finding');
   if (authorized) return result('code-fix', severities, 'explicit-p0-p1-finding');
   if (p3) return result('reply-only', severities, 'p3-no-code-authority');
+  // A clean APPROVED review from a trusted reviewer (e.g. MagicLizi "无 P0/P1") needs no repair turn.
+  if (item.source === 'review' && String(item.reviewState ?? '').toUpperCase() === 'APPROVED') {
+    return result('ignore-infra', [], 'review-approved-clean');
+  }
+  // Format gate review (e.g. MagicLizi `<!-- review-pr:gate-review kind=format ... -->`) asks for PR metadata fixes.
+  if (/<!--\s*review-pr:gate-review\b/i.test(body)) {
+    return result('needs-triage', [], 'format-gate-review');
+  }
+  // An ungraded inline review thread from a trusted human reviewer (e.g. MagicLizi) still blocks merge until resolved.
+  if (liveThread && isTrustedHumanReviewer(item.user ?? item.author, env)) {
+    return result('code-fix', severities, 'review-thread-triage');
+  }
   // A Greptile overview scored 5/5 with no severity finding is a clean bill, not
   // a finding; its inline findings arrive as separate, graded items.
   if (/<!--\s*greptile_summary\s*-->/i.test(body) && /Confidence Score:\s*5\s*\/\s*5/i.test(body)) {
